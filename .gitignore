@@ -1,0 +1,20 @@
+# Generated outputs
+outputs/
+data/scenes/
+*.pt
+*.log
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+venv/
+.venv/
+*.egg-info/
+
+# HuggingFace and torch model cache
+.cache/
+hub/
+
+# VSCode
+.vscode/
