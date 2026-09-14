@@ -1,0 +1,49 @@
+2026-09-14 12:30:32,741 [INFO] =================================================================
+2026-09-14 12:30:32,741 [INFO] Gaussian Scene Editor — Autonomous Driving Pipeline
+2026-09-14 12:30:32,741 [INFO] Bosch Research 3DGS Scene Editing
+2026-09-14 12:30:32,741 [INFO] =================================================================
+2026-09-14 12:30:32,742 [INFO] 
+>>> STAGE 1: 3D Gaussian Scene Initialisation
+2026-09-14 12:30:32,828 [INFO] Initialised driving scene: 5000 Gaussians | road=2000 sky=1000 buildings=1000 vehicles=1000
+2026-09-14 12:30:32,829 [INFO]   Layers: road=3000 sky=1000 vehicles=1000 pedestrian=0
+2026-09-14 12:30:32,830 [INFO]   Opacity range: 0.100–0.100
+2026-09-14 12:30:32,832 [INFO]   Covariance shape: torch.Size([5000, 3, 3])
+2026-09-14 12:30:32,832 [INFO] 
+>>> STAGE 2: Differentiable Gaussian Rasterisation
+2026-09-14 12:30:33,212 [INFO]   Rendered 453 Gaussians in 377ms | Image: torch.Size([192, 256, 3]) | Depth range: 0.0–12.2
+2026-09-14 12:30:33,213 [INFO] 
+>>> STAGE 3: Semantic Segmentation (CLIP + DINO)
+2026-09-14 12:30:33,217 [WARNING] CLIP unavailable: No module named 'clip'. Using random embeddings for testing.
+2026-09-14 12:30:33,218 [INFO] Loading DINOv2 ViT-S/14...
+2026-09-14 12:30:33,337 [INFO] using MLP layer as FFN
+2026-09-14 12:30:33,689 [INFO] DINOv2 loaded
+2026-09-14 12:30:33,835 [WARNING] CLIP unavailable: No module named 'clip'. Using random embeddings for testing.
+2026-09-14 12:30:33,839 [INFO] Selected 0 Gaussians for 'vehicle car automobile' (threshold=0.15, max_score=0.065)
+2026-09-14 12:30:33,840 [WARNING] CLIP unavailable: No module named 'clip'. Using random embeddings for testing.
+2026-09-14 12:30:33,844 [INFO] Selected 0 Gaussians for 'road asphalt ground surface' (threshold=0.15, max_score=0.075)
+2026-09-14 12:30:33,845 [INFO]   Vehicle selection: 0 Gaussians (max CLIP score=0.093)
+2026-09-14 12:30:33,846 [INFO]   Road selection: 0 Gaussians (max CLIP score=0.107)
+2026-09-14 12:30:33,846 [INFO] 
+>>> STAGE 4: Scene Editing
+2026-09-14 12:30:33,858 [INFO] Added 350 Gaussians (layer=0)
+2026-09-14 12:30:33,858 [INFO] Weather augmentation 'rain' (intensity=0.7): 3 edit operations
+2026-09-14 12:30:33,859 [INFO]   Rain augmentation: 3 operations
+2026-09-14 12:30:34,414 [INFO]   Edited scene rendered: 471 Gaussians
+2026-09-14 12:30:34,415 [INFO] 
+>>> STAGE 5: Novel View Synthesis Evaluation
+2026-09-14 12:30:34,432 [WARNING] CLIP unavailable: No module named 'clip'. Using random embeddings for testing.
+2026-09-14 12:30:34,434 [WARNING] CLIP unavailable: No module named 'clip'. Using random embeddings for testing.
+2026-09-14 12:30:34,435 [INFO] Edit evaluation | PSNR=inf dB | SSIM=1.0000 | LPIPS=0.0000 | CLIP=0.059
+2026-09-14 12:30:34,435 [INFO]   PSNR:      inf dB
+2026-09-14 12:30:34,436 [INFO]   SSIM:      1.0000
+2026-09-14 12:30:34,436 [INFO]   LPIPS:     0.0000
+2026-09-14 12:30:34,436 [INFO]   CLIP score:0.0591
+2026-09-14 12:30:34,439 [INFO] Saved Gaussian scene: C:\Users\mallv\Documents\Git Projects\gaussian_scene_editor\gaussian_scene_editor\data\scenes\driving_scene_edited.pt
+2026-09-14 12:30:34,444 [INFO] 
+=================================================================
+2026-09-14 12:30:34,445 [INFO] Pipeline complete in 1.7s
+2026-09-14 12:30:34,445 [INFO]   Gaussians:      5350
+2026-09-14 12:30:34,445 [INFO]   PSNR:           inf dB
+2026-09-14 12:30:34,445 [INFO]   CLIP score:     0.0591
+2026-09-14 12:30:34,446 [INFO]   Scene saved:    C:\Users\mallv\Documents\Git Projects\gaussian_scene_editor\gaussian_scene_editor\data\scenes\driving_scene_edited.pt
+2026-09-14 12:30:34,446 [INFO] =================================================================

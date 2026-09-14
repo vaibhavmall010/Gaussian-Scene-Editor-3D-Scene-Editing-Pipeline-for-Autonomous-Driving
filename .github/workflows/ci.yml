@@ -1,0 +1,54 @@
+name: Gaussian Scene Editor CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt') }}
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install torch numpy Pillow pytest scipy --index-url https://download.pytorch.org/whl/cpu
+      - name: Lint
+        run: |
+          pip install flake8
+          flake8 scene/ rendering/ semantic/ editing/ evaluation/ pipeline/ tests/ \
+            --max-line-length=120 --ignore=E501,W503,E402 --exclude=__pycache__
+        continue-on-error: true
+      - name: Create output dirs
+        run: mkdir -p data/scenes outputs
+      - name: Run tests
+        run: pytest tests/ -v --tb=short --no-header
+      - name: Pipeline smoke test
+        run: python pipeline/run_pipeline.py
+      - name: Verify outputs
+        run: |
+          python -c "
+          import torch, os
+          assert os.path.exists('data/scenes/driving_scene_edited.pt')
+          r = torch.load('outputs/pipeline_results.pt', weights_only=False)
+          assert r['original_render'].shape == torch.Size([192, 256, 3])
+          assert 'edit_psnr' in r['metrics']
+          print(f'Outputs verified | PSNR={r[\"metrics\"][\"edit_psnr\"]:.2f} dB')
+          "
+      - name: Upload outputs
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pipeline-outputs
+          path: outputs/
+          if-no-files-found: ignore
