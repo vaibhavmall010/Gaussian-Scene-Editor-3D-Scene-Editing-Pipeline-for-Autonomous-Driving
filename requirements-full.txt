@@ -1,0 +1,9 @@
+# Optional models. Without these the pipeline still runs, but CLIP/DINOv2
+# selection uses random embeddings and LPIPS falls back to a scaled MSE.
+# The pipeline log and the metrics dict report which backend was used.
+-r requirements.txt
+lpips>=0.1.4
+ftfy
+regex
+git+https://github.com/openai/CLIP.git
+# DINOv2 is fetched through torch.hub (facebookresearch/dinov2) on first use.

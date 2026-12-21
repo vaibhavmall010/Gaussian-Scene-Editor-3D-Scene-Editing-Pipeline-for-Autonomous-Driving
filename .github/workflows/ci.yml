@@ -2,9 +2,9 @@ name: Gaussian Scene Editor CI
 
 on:
   push:
-    branches: [main, develop]
+    branches: [master, main, develop]
   pull_request:
-    branches: [main]
+    branches: [master, main]
 
 jobs:
   test:
@@ -22,7 +22,9 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install torch numpy Pillow pytest scipy --index-url https://download.pytorch.org/whl/cpu
+          # CPU-only torch from the PyTorch index; everything else from PyPI
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy Pillow pytest scipy
       - name: Lint
         run: |
           pip install flake8

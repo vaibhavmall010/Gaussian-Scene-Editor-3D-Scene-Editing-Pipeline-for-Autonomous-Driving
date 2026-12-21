@@ -1,37 +1,38 @@
 """
 rendering/rasteriser.py
 
-Differentiable 3D Gaussian Rasteriser
+Differentiable, tile-based 3D Gaussian rasteriser in pure PyTorch.
 
-Implements the alpha-compositing tile-based rasterisation from
-Kerbl et al. 2023 "3D Gaussian Splatting for Real-Time Radiance
-Field Rendering" in pure PyTorch.
+Implements the rendering algorithm of Kerbl et al. 2023, "3D Gaussian
+Splatting for Real-Time Radiance Field Rendering", without CUDA kernels.
 
 Why PyTorch instead of CUDA kernels?
-  The original 3DGS uses hand-written CUDA kernels (diff-gaussian-rasterization)
-  for GPU-accelerated tile-based rasterisation. For this project we implement
-  a pure PyTorch version that:
-  1. Runs without CUDA extension compilation
+  The reference implementation (diff-gaussian-rasterization) uses hand-written
+  CUDA kernels. This version:
+  1. Runs on any CPU, without compiling a CUDA extension
   2. Is fully differentiable via autograd
-  3. Is inspectable and debuggable
-  4. Demonstrates understanding of the algorithm
-
-  Production systems (like Bosch's 3DGEER) use the CUDA kernels. The
-  algorithm is identical — only the execution backend differs.
+  3. Is easy to inspect and debug step by step
+  It follows the same algorithm (project, cull, tile, sort, composite) and is
+  much slower than the CUDA kernels.
 
 Camera model:
-  Standard pinhole camera with:
-  - Intrinsic matrix K = [[fx,0,cx],[0,fy,cy],[0,0,1]]
-  - Extrinsic: rotation R (3x3) and translation t (3,)
-  - Image dimensions: H x W
+  Pinhole camera in the OpenCV convention: x right, y down, z forward
+  (points in front of the camera have positive depth).
+  - Intrinsics fx, fy, cx, cy
+  - Extrinsics: world-to-camera rotation R (3x3) and translation t (3,)
 
 Rendering pipeline:
-  1. Transform Gaussian positions to camera space
-  2. Cull Gaussians outside frustum
-  3. Project to 2D screen space (means + covariance)
-  4. Sort by depth (back-to-front)
-  5. Alpha-composite in front-to-back order
-  6. Output: (H, W, 3) RGB image tensor
+  1. Project every Gaussian to a 2D mean and 2D covariance (EWA splatting)
+  2. Cull Gaussians behind the camera, outside the image or nearly transparent
+  3. Sort the remaining Gaussians front to back by depth
+  4. Split the image into TILE x TILE pixel tiles and assign each Gaussian to
+     every tile its 3-sigma ellipse overlaps
+  5. For each tile, alpha-composite its depth-sorted Gaussians front to back:
+         C = sum_i c_i * a_i * T_i + T_final * background,
+         T_i = prod_{j<i} (1 - a_j)
+     with a_i clamped to 0.99 and contributions below 1/255 ignored, as in
+     the paper. A tile stops early once every pixel is fully covered.
+  6. Output: (H, W, 3) RGB image, plus depth and alpha maps
 """
 
 import logging
@@ -48,11 +49,10 @@ log = logging.getLogger("RASTER")
 @dataclass
 class Camera:
     """
-    Pinhole camera model.
+    Pinhole camera model (OpenCV convention: x right, y down, z forward).
 
     Supports the standard perspective camera used in most driving datasets.
-    For fisheye cameras (as in Bosch 3DGEER), the projection step would
-    be replaced with a radial distortion model.
+    Fisheye cameras would need a distortion model in the projection step.
     """
     fx: float           # focal length x (pixels)
     fy: float           # focal length y (pixels)
@@ -67,15 +67,25 @@ class Camera:
     def from_lookat(cls, position: np.ndarray, target: np.ndarray,
                     up: np.ndarray, fx: float, fy: float,
                     width: int, height: int) -> "Camera":
-        """Create camera looking from position toward target."""
-        z = (position - target)
-        z = z / (np.linalg.norm(z) + 1e-8)
-        x = np.cross(up, z)
-        x = x / (np.linalg.norm(x) + 1e-8)
-        y = np.cross(z, x)
+        """Create a camera at `position` looking toward `target`.
 
-        R = np.stack([x, y, z], axis=0)  # (3, 3) world-to-camera
-        t = -R @ position                 # (3,)
+        Builds the world-to-camera rotation in the OpenCV convention used by
+        GaussianScene.project_to_2d: rows are the camera's right, down and
+        forward axes, so points in front of the camera get positive depth and
+        image y grows downward.
+        """
+        position = np.asarray(position, dtype=np.float64)
+        target = np.asarray(target, dtype=np.float64)
+        up = np.asarray(up, dtype=np.float64)
+
+        forward = target - position
+        forward = forward / (np.linalg.norm(forward) + 1e-8)
+        right = np.cross(forward, up)
+        right = right / (np.linalg.norm(right) + 1e-8)
+        down = np.cross(forward, right)
+
+        R = np.stack([right, down, forward], axis=0)  # (3, 3) world-to-camera
+        t = -R @ position                              # (3,)
 
         return cls(
             fx=fx, fy=fy,
@@ -91,142 +101,188 @@ class Camera:
         return self
 
 
+TILE = 16                 # tile size in pixels, as in the reference implementation
+ALPHA_MAX = 0.99          # per-splat opacity clamp (Kerbl et al. 2023)
+ALPHA_MIN = 1.0 / 255.0   # ignore contributions that cannot change a pixel
+T_EPS = 1e-4              # stop a tile once transmittance drops below this
+CHUNK = 1024              # Gaussians composited per step inside a tile
+
+
+def _composite_tile(px, py, means, inv_a, inv_b, inv_c, opac, cols, deps):
+    """
+    Alpha-composite depth-sorted splats over the pixels of one tile.
+
+    Args:
+        px, py: (P,) pixel-centre coordinates of the tile
+        means:  (K, 2) 2D means, sorted front to back
+        inv_a, inv_b, inv_c: (K,) entries of the inverse 2D covariance
+        opac:   (K,) opacities
+        cols:   (K, 3) colours
+        deps:   (K,) depths
+
+    Returns:
+        colour (P, 3), depth (P,), final transmittance (P,)
+    """
+    P = px.shape[0]
+    device = px.device
+    colour = torch.zeros(P, 3, device=device)
+    depth = torch.zeros(P, device=device)
+    T = torch.ones(P, device=device)
+
+    K = means.shape[0]
+    for start in range(0, K, CHUNK):
+        end = min(start + CHUNK, K)
+        dx = px.unsqueeze(1) - means[start:end, 0].unsqueeze(0)   # (P, k)
+        dy = py.unsqueeze(1) - means[start:end, 1].unsqueeze(0)
+        power = -0.5 * (inv_a[start:end] * dx * dx
+                        + 2.0 * inv_b[start:end] * dx * dy
+                        + inv_c[start:end] * dy * dy)
+        power = torch.clamp(power, max=0.0)
+        alpha = torch.clamp(opac[start:end] * torch.exp(power), max=ALPHA_MAX)
+        alpha = alpha * (alpha >= ALPHA_MIN)
+
+        # Exclusive cumulative product: transmittance in front of each splat,
+        # continuing from the transmittance left by earlier chunks.
+        one_minus = 1.0 - alpha
+        cum = torch.cumprod(one_minus, dim=1)
+        T_before = T.unsqueeze(1) * torch.cat(
+            [torch.ones(P, 1, device=device), cum[:, :-1]], dim=1)
+        weight = alpha * T_before                                  # (P, k)
+
+        colour = colour + weight @ cols[start:end]
+        depth = depth + weight @ deps[start:end]
+        T = T * cum[:, -1]
+
+        if bool((T < T_EPS).all()):
+            break
+
+    return colour, depth, T
+
+
 def render_gaussians(
     scene:   "GaussianScene",  # type: ignore
     camera:  Camera,
     bg_colour: torch.Tensor = None,
+    tile_size: int = TILE,
 ) -> dict:
     """
-    Render a 3D Gaussian scene from a camera viewpoint.
-
-    This implements the core 3DGS rendering algorithm:
-    project → sort → alpha-composite → accumulate colour
+    Render a 3D Gaussian scene from a camera viewpoint with tile-based
+    rasterisation.
 
     Args:
         scene:      GaussianScene with N Gaussians
         camera:     Camera viewpoint
         bg_colour:  (3,) background colour (default: white)
+        tile_size:  tile edge length in pixels (default 16)
 
     Returns:
         dict with keys: image (H, W, 3), depth (H, W), alpha (H, W),
-                        n_rendered (int), radii (N,)
+                        n_rendered (int), radii (N,), n_tiles (int),
+                        tile_assignments (int, Gaussian-tile pairs)
     """
     device = scene.device
-    H, W   = camera.height, camera.width
+    H, W = camera.height, camera.width
 
     if bg_colour is None:
         bg_colour = torch.ones(3, device=device)
+    bg_colour = bg_colour.to(device)
 
-    # ── Step 1: Project all Gaussians ────────────────────────────────────
-    proj    = scene.project_to_2d(camera)
+    # Step 1: project all Gaussians
+    proj = scene.project_to_2d(camera)
     means2d = proj["means2d"]   # (N, 2)
-    cov2d   = proj["cov2d"]     # (N, 2, 2)
-    depths  = proj["depths"]    # (N,)
-    valid   = proj["valid"]     # (N,) bool
+    cov2d = proj["cov2d"]       # (N, 2, 2)
+    depths = proj["depths"]     # (N,)
+    valid = proj["valid"]       # (N,) bool
 
     opacity = scene.get_opacity().squeeze(1)   # (N,)
     colours = scene.get_colour()               # (N, 3)
 
-    # ── Step 2: Cull Gaussians outside image bounds ───────────────────────
-    # Compute 2D bounding radius from covariance eigenvalues
-    trace   = cov2d[:, 0, 0] + cov2d[:, 1, 1]
-    det     = cov2d[:, 0, 0] * cov2d[:, 1, 1] - cov2d[:, 0, 1] * cov2d[:, 1, 0]
-    disc    = torch.clamp(trace ** 2 / 4 - det, min=0)
+    # Step 2: cull Gaussians outside the image, using the 3-sigma radius of
+    # the larger eigenvalue of the 2D covariance
+    trace = cov2d[:, 0, 0] + cov2d[:, 1, 1]
+    det = cov2d[:, 0, 0] * cov2d[:, 1, 1] - cov2d[:, 0, 1] * cov2d[:, 1, 0]
+    disc = torch.clamp(trace ** 2 / 4 - det, min=0)
     lambda1 = trace / 2 + torch.sqrt(disc)
-    radii   = 3.0 * torch.sqrt(torch.clamp(lambda1, min=0))  # 3-sigma radius
+    radii = 3.0 * torch.sqrt(torch.clamp(lambda1, min=0))
 
     in_x = (means2d[:, 0] + radii > 0) & (means2d[:, 0] - radii < W)
     in_y = (means2d[:, 1] + radii > 0) & (means2d[:, 1] - radii < H)
     valid = valid & in_x & in_y & (opacity > 1e-4)
 
+    n_tiles_x = math.ceil(W / tile_size)
+    n_tiles_y = math.ceil(H / tile_size)
+
     n_rendered = int(valid.sum().item())
     if n_rendered == 0:
         return {
-            "image":      bg_colour.unsqueeze(0).unsqueeze(0).expand(H, W, 3),
+            "image":      bg_colour.view(1, 1, 3).expand(H, W, 3).clone(),
             "depth":      torch.zeros(H, W, device=device),
             "alpha":      torch.zeros(H, W, device=device),
             "n_rendered": 0,
             "radii":      radii,
+            "n_tiles":    n_tiles_x * n_tiles_y,
+            "tile_assignments": 0,
         }
 
-    # ── Step 3: Sort valid Gaussians by depth (front to back) ────────────
+    # Step 3: sort the remaining Gaussians front to back
     valid_idx = torch.where(valid)[0]
-    sort_idx  = torch.argsort(depths[valid_idx])
-    sorted_idx = valid_idx[sort_idx]
+    sorted_idx = valid_idx[torch.argsort(depths[valid_idx])]
 
-    m2d_s = means2d[sorted_idx]     # (M, 2)
-    c2d_s = cov2d[sorted_idx]       # (M, 2, 2)
-    op_s  = opacity[sorted_idx]     # (M,)
-    col_s = colours[sorted_idx]     # (M, 3)
-    dep_s = depths[sorted_idx]      # (M,)
+    m2d = means2d[sorted_idx]       # (M, 2)
+    c2d = cov2d[sorted_idx]         # (M, 2, 2)
+    op = opacity[sorted_idx]        # (M,)
+    col = colours[sorted_idx]       # (M, 3)
+    dep = depths[sorted_idx]        # (M,)
+    rad = radii[sorted_idx].detach()
 
-    # ── Step 4: Alpha composite onto image ────────────────────────────────
-    # Efficient vectorised rasterisation using Gaussian splat kernels
-    image = bg_colour.clone().unsqueeze(0).unsqueeze(0).expand(H, W, 3).clone()
+    det_2d = torch.clamp(c2d[:, 0, 0] * c2d[:, 1, 1] - c2d[:, 0, 1] * c2d[:, 1, 0], min=1e-6)
+    inv_a = c2d[:, 1, 1] / det_2d
+    inv_b = -c2d[:, 0, 1] / det_2d
+    inv_c = c2d[:, 0, 0] / det_2d
+
+    # Step 4: tile range covered by each Gaussian's 3-sigma bounding box
+    m_det = m2d.detach()
+    tx0 = torch.clamp(torch.floor((m_det[:, 0] - rad) / tile_size), 0, n_tiles_x - 1).long()
+    tx1 = torch.clamp(torch.floor((m_det[:, 0] + rad) / tile_size), 0, n_tiles_x - 1).long()
+    ty0 = torch.clamp(torch.floor((m_det[:, 1] - rad) / tile_size), 0, n_tiles_y - 1).long()
+    ty1 = torch.clamp(torch.floor((m_det[:, 1] + rad) / tile_size), 0, n_tiles_y - 1).long()
+
+    image = torch.zeros(H, W, 3, device=device)
     depth = torch.zeros(H, W, device=device)
     alpha = torch.zeros(H, W, device=device)
+    tile_assignments = 0
 
-    # Process Gaussians in batches for memory efficiency
-    BATCH = 512
-    M     = sorted_idx.shape[0]
+    # Step 5: composite each tile independently
+    for ty in range(n_tiles_y):
+        y0, y1 = ty * tile_size, min((ty + 1) * tile_size, H)
+        rows = (ty0 <= ty) & (ty1 >= ty)
+        for tx in range(n_tiles_x):
+            x0, x1 = tx * tile_size, min((tx + 1) * tile_size, W)
+            in_tile = rows & (tx0 <= tx) & (tx1 >= tx)
+            idx = torch.where(in_tile)[0]          # stays front-to-back sorted
+            tile_assignments += int(idx.numel())
 
-    # Coordinate grids
-    y_grid, x_grid = torch.meshgrid(
-        torch.arange(H, device=device, dtype=torch.float32),
-        torch.arange(W, device=device, dtype=torch.float32),
-        indexing="ij",
-    )  # both (H, W)
+            ys, xs = torch.meshgrid(
+                torch.arange(y0, y1, device=device, dtype=torch.float32),
+                torch.arange(x0, x1, device=device, dtype=torch.float32),
+                indexing="ij",
+            )
+            px, py = xs.reshape(-1), ys.reshape(-1)
 
-    remaining_T = torch.ones(H, W, device=device)  # transmittance
+            if idx.numel() == 0:
+                tile_col = bg_colour.view(1, 3).expand(px.shape[0], 3)
+                tile_dep = torch.zeros(px.shape[0], device=device)
+                tile_T = torch.ones(px.shape[0], device=device)
+            else:
+                tile_col, tile_dep, tile_T = _composite_tile(
+                    px, py, m2d[idx], inv_a[idx], inv_b[idx], inv_c[idx],
+                    op[idx], col[idx], dep[idx])
+                tile_col = tile_col + tile_T.unsqueeze(1) * bg_colour.view(1, 3)
 
-    for b_start in range(0, M, BATCH):
-        b_end   = min(b_start + BATCH, M)
-        b_means = m2d_s[b_start:b_end]    # (B, 2)
-        b_cov   = c2d_s[b_start:b_end]    # (B, 2, 2)
-        b_op    = op_s[b_start:b_end]     # (B,)
-        b_col   = col_s[b_start:b_end]    # (B, 3)
-        b_dep   = dep_s[b_start:b_end]    # (B,)
-        B       = b_end - b_start
-
-        # Inverse covariance for Gaussian kernel
-        det_2d = (b_cov[:, 0, 0] * b_cov[:, 1, 1] -
-                  b_cov[:, 0, 1] * b_cov[:, 1, 0])
-        det_2d = torch.clamp(det_2d, min=1e-6)
-
-        inv_cov = torch.zeros_like(b_cov)
-        inv_cov[:, 0, 0] =  b_cov[:, 1, 1] / det_2d
-        inv_cov[:, 1, 1] =  b_cov[:, 0, 0] / det_2d
-        inv_cov[:, 0, 1] = -b_cov[:, 0, 1] / det_2d
-        inv_cov[:, 1, 0] = -b_cov[:, 1, 0] / det_2d
-
-        # Compute Gaussian kernel at each pixel for each splat in batch
-        dx = x_grid.unsqueeze(-1) - b_means[:, 0].unsqueeze(0).unsqueeze(0)  # (H,W,B)
-        dy = y_grid.unsqueeze(-1) - b_means[:, 1].unsqueeze(0).unsqueeze(0)
-
-        # Mahalanobis distance: [dx dy] · Σ⁻¹ · [dx dy]ᵀ
-        a = inv_cov[:, 0, 0].view(1, 1, B)
-        b_ = inv_cov[:, 0, 1].view(1, 1, B)
-        c = inv_cov[:, 1, 1].view(1, 1, B)
-        power = -0.5 * (a * dx**2 + 2 * b_ * dx * dy + c * dy**2)  # (H,W,B)
-        power = torch.clamp(power, max=0)
-
-        gaussian_weight = b_op.view(1, 1, B) * torch.exp(power)     # (H,W,B)
-        alpha_per_splat  = gaussian_weight * remaining_T.unsqueeze(-1)
-
-        # Accumulate colour: C = Σ α_i · T_i · c_i
-        colour_contrib = alpha_per_splat.unsqueeze(-1) * b_col.view(1, 1, B, 3)
-        image         += colour_contrib.sum(dim=2)   # (H,W,3)
-        image          = torch.clamp(image, 0, 1)
-
-        # Depth: weighted average by alpha
-        depth_contrib  = (alpha_per_splat * b_dep.view(1, 1, B)).sum(dim=2)
-        depth         += depth_contrib
-
-        # Update transmittance T = Π(1 - α_i)
-        remain_update  = (1 - gaussian_weight).prod(dim=2)
-        remaining_T   *= remain_update
-
-        alpha = 1 - remaining_T
+            h, w = y1 - y0, x1 - x0
+            image[y0:y1, x0:x1] = tile_col.view(h, w, 3)
+            depth[y0:y1, x0:x1] = tile_dep.view(h, w)
+            alpha[y0:y1, x0:x1] = (1.0 - tile_T).view(h, w)
 
     return {
         "image":      image,           # (H, W, 3)
@@ -234,6 +290,8 @@ def render_gaussians(
         "alpha":      alpha,           # (H, W)
         "n_rendered": n_rendered,
         "radii":      radii,
+        "n_tiles":    n_tiles_x * n_tiles_y,
+        "tile_assignments": tile_assignments,
     }
 
 

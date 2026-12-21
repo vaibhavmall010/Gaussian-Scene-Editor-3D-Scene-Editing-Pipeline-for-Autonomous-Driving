@@ -24,11 +24,18 @@ import numpy as np
 import torch
 
 
+def _save_png(image: torch.Tensor, path: str) -> None:
+    """Save an (H, W, 3) render in [0, 1] as a PNG."""
+    from PIL import Image
+    arr = (image.clamp(0, 1).cpu().numpy() * 255).astype(np.uint8)
+    Image.fromarray(arr).save(path)
+
+
 def run(n_gaussians: int = 5000, device: str = "cpu"):
     t0 = time.time()
     log.info("=" * 65)
     log.info("Gaussian Scene Editor — Autonomous Driving Pipeline")
-    log.info("Bosch Research 3DGS Scene Editing")
+    log.info("Synthetic street scene | tile-based 3DGS rasteriser in PyTorch")
     log.info("=" * 65)
 
     # ── Stage 1: Initialise 3DGS scene ───────────────────────────────────
@@ -130,12 +137,19 @@ def run(n_gaussians: int = 5000, device: str = "cpu"):
     log.info(f"  SSIM:      {metrics['edit_ssim']:.4f}")
     log.info(f"  LPIPS:     {metrics['edit_lpips']:.4f}")
     log.info(f"  CLIP score:{metrics['clip_score']:.4f}")
+    log.info(f"  Backends:  LPIPS={metrics['lpips_backend']} | CLIP={metrics['clip_backend']}")
+    log.info("  (edit PSNR/SSIM/LPIPS compare edited vs original: they measure how much "
+             "the edit changed the image, not image quality)")
 
     # Save scene and outputs
     scene_path = os.path.join(PROJECT_ROOT, "data", "scenes", "driving_scene_edited.pt")
     scene.save(scene_path)
 
     results_path = os.path.join(PROJECT_ROOT, "outputs", "pipeline_results.pt")
+    original_render = original_render.detach()
+    edited_render = edited_render.detach()
+    _save_png(original_render, os.path.join(PROJECT_ROOT, "outputs", "render_original.png"))
+    _save_png(edited_render, os.path.join(PROJECT_ROOT, "outputs", "render_rain.png"))
     torch.save({
         "original_render":  original_render,
         "edited_render":    edited_render,

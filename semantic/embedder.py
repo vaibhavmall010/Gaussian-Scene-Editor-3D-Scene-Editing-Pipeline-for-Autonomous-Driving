@@ -33,8 +33,8 @@ This mirrors the approach in:
 - SAGA (Cen et al. 2023) — Segment Any Gaussian using SAM + DINO
 - LangSplat (Qin et al. 2024) — language-embedded 3D Gaussians
 
-Both Bosch's scene editing pipeline and autonomous driving data
-augmentation systems use similar text-conditioned Gaussian selection
+Autonomous driving data augmentation systems use similar text-conditioned
+Gaussian selection
 to modify specific semantic regions (e.g., "change road to wet",
 "remove parked vehicles", "add snow to rooftops").
 """
@@ -57,31 +57,41 @@ DINO_DIM  = 384   # DINOv2 ViT-S/14 embedding dimension
 _clip_model    = None
 _clip_preproc  = None
 _dino_model    = None
+_clip_failed   = False   # remember failed loads so we warn once, not per call
+_dino_failed   = False
 
 
 def load_clip(device: str = "cpu"):
     """Load CLIP ViT-B/32. Returns (model, preprocess) tuple."""
-    global _clip_model, _clip_preproc
+    global _clip_model, _clip_preproc, _clip_failed
     if _clip_model is not None:
         return _clip_model, _clip_preproc
+    if _clip_failed:
+        return None, None
 
     try:
-        import clip  # pip install git+https://github.com/openai/CLIP.git
+        import clip  # pip install -r requirements-full.txt
         log.info("Loading CLIP ViT-B/32...")
         _clip_model, _clip_preproc = clip.load("ViT-B/32", device=device)
         _clip_model.eval()
         log.info("CLIP loaded")
         return _clip_model, _clip_preproc
     except Exception as e:
-        log.warning(f"CLIP unavailable: {e}. Using random embeddings for testing.")
+        log.warning(f"CLIP unavailable: {e}. Falling back to RANDOM embeddings: "
+                    "text selection and CLIP scores are not meaningful. "
+                    "Install requirements-full.txt for the real model.")
+        _clip_model = None
+        _clip_failed = True
         return None, None
 
 
 def load_dino(device: str = "cpu"):
     """Load DINOv2 ViT-S/14."""
-    global _dino_model
+    global _dino_model, _dino_failed
     if _dino_model is not None:
         return _dino_model
+    if _dino_failed:
+        return None
 
     try:
         log.info("Loading DINOv2 ViT-S/14...")
@@ -91,8 +101,21 @@ def load_dino(device: str = "cpu"):
         log.info("DINOv2 loaded")
         return _dino_model
     except Exception as e:
-        log.warning(f"DINOv2 unavailable: {e}. Using random embeddings for testing.")
+        log.warning(f"DINOv2 unavailable: {e}. Falling back to RANDOM features: "
+                    "the DINOv2 part of the selection score is not meaningful.")
+        _dino_failed = True
         return None
+
+
+def clip_backend(device: str = "cpu") -> str:
+    """Return "clip-vit-b32" if CLIP loaded, otherwise "random-fallback"."""
+    model, _ = load_clip(device)
+    return "clip-vit-b32" if model is not None else "random-fallback"
+
+
+def dino_backend(device: str = "cpu") -> str:
+    """Return "dinov2-vits14" if DINOv2 loaded, otherwise "random-fallback"."""
+    return "dinov2-vits14" if load_dino(device) is not None else "random-fallback"
 
 
 # ── Embedding extraction ──────────────────────────────────────────────────────

@@ -12,10 +12,15 @@ Metrics implemented:
   LPIPS — Learned Perceptual Image Patch Similarity (lower = better)
   CLIP Score — Semantic alignment between edit and text prompt (higher = better)
 
-These are the exact metrics used in:
-  - Kerbl et al. 2023 (original 3DGS paper) — PSNR, SSIM, LPIPS
-  - LangSplat, GaussianEditor — CLIP score for edit quality
-  - Bosch 3DGEER — PSNR, SSIM for fisheye rendering quality
+These are the metrics used in:
+  - Kerbl et al. 2023 (original 3DGS paper): PSNR, SSIM, LPIPS
+  - LangSplat, GaussianEditor: CLIP score for edit quality
+
+Fallbacks: if the `lpips` package or CLIP is not installed, LPIPS is replaced
+by a scaled MSE and the CLIP score by random embeddings. evaluate_edit()
+reports which backend produced each number (`lpips_backend`,
+`clip_backend`), so fallback values are never mistaken for the real metric.
+Install requirements-full.txt to use the real models.
 
 Autonomous driving benchmarks (nuScenes, Waymo, KITTI) use PSNR and SSIM
 to evaluate novel view synthesis quality for data augmentation.
@@ -97,6 +102,15 @@ def compute_ssim(pred: torch.Tensor, target: torch.Tensor,
     return float(ssim_map.mean().item())
 
 
+def lpips_backend() -> str:
+    """Return which implementation compute_lpips() uses."""
+    try:
+        import lpips  # noqa: F401
+        return "lpips-vgg"
+    except ImportError:
+        return "mse-fallback"
+
+
 def compute_lpips(pred: torch.Tensor, target: torch.Tensor) -> float:
     """
     Learned Perceptual Image Patch Similarity.
@@ -104,7 +118,8 @@ def compute_lpips(pred: torch.Tensor, target: torch.Tensor) -> float:
     Uses deep VGG features to measure perceptual similarity.
     Lower = more perceptually similar.
 
-    Falls back to MSE-based approximation if lpips not installed.
+    Falls back to a scaled MSE if the lpips package is not installed. That
+    fallback is NOT LPIPS; use lpips_backend() to see which one ran.
 
     Args:
         pred, target: (H, W, 3) float tensors in [0, 1]
@@ -125,8 +140,8 @@ def compute_lpips(pred: torch.Tensor, target: torch.Tensor) -> float:
         return float(score.item())
 
     except ImportError:
-        # Fallback: normalised MSE as LPIPS approximation
-        # Not identical to true LPIPS but correlates well for evaluation
+        # Fallback when lpips is not installed: scaled MSE. This is a pixel
+        # difference, not a perceptual metric, and is labelled as such.
         mse = F.mse_loss(pred, target)
         return float(torch.clamp(mse * 5, 0, 1).item())
 
@@ -192,19 +207,20 @@ def evaluate_edit(
     # Semantic alignment (CLIP score)
     results["clip_score"] = compute_clip_score(rendered_edited, edit_prompt, device)
 
-    # Quality labels
-    psnr = results["edit_psnr"]
-    if not math.isinf(psnr):
-        results["psnr_quality"] = (
-            "excellent" if psnr > 35 else
-            "good"      if psnr > 30 else
-            "fair"      if psnr > 25 else
-            "poor"
-        )
+    # Which implementation produced each number
+    from semantic.embedder import clip_backend
+    results["lpips_backend"] = lpips_backend()
+    results["clip_backend"]  = clip_backend(device)
+
+    # Note: edit_psnr compares the edited render with the ORIGINAL render, so
+    # it measures how much the edit changed the image, not image quality. A
+    # strong edit such as rain should give a low edit_psnr. The CLIP score is
+    # the measure of whether the edit matches the prompt.
 
     log.info(
         f"Edit evaluation | PSNR={results['edit_psnr']:.1f} dB | "
         f"SSIM={results['edit_ssim']:.4f} | LPIPS={results['edit_lpips']:.4f} | "
-        f"CLIP={results['clip_score']:.3f}"
+        f"CLIP={results['clip_score']:.3f} "
+        f"(lpips: {results['lpips_backend']}, clip: {results['clip_backend']})"
     )
     return results
