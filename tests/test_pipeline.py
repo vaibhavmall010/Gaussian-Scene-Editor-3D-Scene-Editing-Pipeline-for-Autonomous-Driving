@@ -1,5 +1,5 @@
 """
-tests/test_pipeline.py — Gaussian Scene Editor test suite (35 tests)
+tests/test_pipeline.py — Gaussian Scene Editor test suite
 
 All tests run without CLIP/DINOv2 models or GPU.
 Fallback paths ensure full CI compatibility.
@@ -277,3 +277,70 @@ class TestMetrics:
         img  = torch.rand(32, 32, 3)
         lpips = compute_lpips(img, img)
         assert lpips < 0.05
+
+
+# ── Rasteriser correctness against a simple reference ─────────────────────────
+
+def _reference_render(scene, camera, bg):
+    """
+    Straightforward per-Gaussian compositing over the whole image, without
+    tiles: C = sum_i c_i a_i T_i + T_final * bg, with Gaussians sorted front
+    to back. Used to check the tile-based rasteriser.
+    """
+    from rendering.rasteriser import ALPHA_MAX, ALPHA_MIN
+    H, W = camera.height, camera.width
+    proj = scene.project_to_2d(camera)
+    m, cov, dep, valid = proj["means2d"], proj["cov2d"], proj["depths"], proj["valid"]
+    op = scene.get_opacity().squeeze(1)
+    col = scene.get_colour()
+    valid = valid & (op > 1e-4)
+    order = torch.where(valid)[0][torch.argsort(dep[valid])]
+
+    ys, xs = torch.meshgrid(torch.arange(H, dtype=torch.float32),
+                            torch.arange(W, dtype=torch.float32), indexing="ij")
+    image = torch.zeros(H, W, 3)
+    T = torch.ones(H, W)
+    for i in order.tolist():
+        c = cov[i]
+        det = torch.clamp(c[0, 0] * c[1, 1] - c[0, 1] * c[1, 0], min=1e-6)
+        a, b, cc = c[1, 1] / det, -c[0, 1] / det, c[0, 0] / det
+        dx, dy = xs - m[i, 0], ys - m[i, 1]
+        power = torch.clamp(-0.5 * (a * dx * dx + 2 * b * dx * dy + cc * dy * dy), max=0.0)
+        alpha = torch.clamp(op[i] * torch.exp(power), max=ALPHA_MAX)
+        alpha = alpha * (alpha >= ALPHA_MIN)
+        image += (alpha * T).unsqueeze(-1) * col[i]
+        T = T * (1 - alpha)
+    return image + T.unsqueeze(-1) * bg
+
+
+class TestRasteriserReference:
+    def test_single_tile_matches_reference_compositing(self, small_scene, camera):
+        from rendering.rasteriser import render_gaussians
+        bg = torch.tensor([0.2, 0.3, 0.4])
+        with torch.no_grad():
+            ours = render_gaussians(small_scene, camera, bg_colour=bg,
+                                    tile_size=max(camera.width, camera.height))["image"]
+            ref = _reference_render(small_scene, camera, bg)
+        assert torch.allclose(ours, ref, atol=1e-3)
+
+    def test_tiled_render_close_to_reference(self, small_scene, camera):
+        # 16x16 tiles only drop splat tails beyond the 3-sigma bounding box
+        from rendering.rasteriser import render_gaussians
+        bg = torch.tensor([0.2, 0.3, 0.4])
+        with torch.no_grad():
+            ours = render_gaussians(small_scene, camera, bg_colour=bg, tile_size=16)
+            ref = _reference_render(small_scene, camera, bg)
+        assert ours["n_tiles"] == 4 * 3
+        assert (ours["image"] - ref).abs().mean() < 0.01
+
+    def test_render_is_not_blank(self, small_scene, camera):
+        from rendering.rasteriser import render_gaussians
+        with torch.no_grad():
+            img = render_gaussians(small_scene, camera)["image"]
+        assert img.std() > 0.02, "render is a flat colour"
+
+    def test_metric_backends_are_reported(self):
+        from evaluation.metrics import evaluate_edit
+        r = evaluate_edit(torch.rand(32, 32, 3), torch.rand(32, 32, 3), "wet road")
+        assert r["lpips_backend"] in ("lpips-vgg", "mse-fallback")
+        assert r["clip_backend"] in ("clip-vit-b32", "random-fallback")

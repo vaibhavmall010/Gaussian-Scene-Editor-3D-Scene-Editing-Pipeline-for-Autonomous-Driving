@@ -4,8 +4,8 @@ scene/gaussians.py
 3D Gaussian Scene Representation
 
 This module implements the core 3DGS (3D Gaussian Splatting) scene
-representation from Kerbl et al. 2023, extended for autonomous driving
-scenes as used in Bosch Research's 3DGEER (ICLR 2026).
+representation from Kerbl et al. 2023, applied to a synthetic
+autonomous-driving street scene.
 
 What is a 3D Gaussian?
   A 3D Gaussian is a volumetric "splat" defined by:
@@ -20,8 +20,8 @@ Why Gaussians for autonomous driving?
   - Real-time rendering: sorted and alpha-composited as 2D ellipses
   - Explicit representation: each Gaussian has spatial extent
   - Differentiable: gradients flow through rasterisation to parameters
-  - Scalable: modern driving scenes use 1-10 million Gaussians
-  - Supports fisheye cameras: as demonstrated in Bosch 3DGEER paper
+  - Scalable: reconstructed real driving scenes often use millions of
+    Gaussians
 
 Autonomous driving scene structure:
   A driving scene is decomposed into semantic layers:
@@ -55,7 +55,7 @@ class GaussianSceneConfig:
     n_gaussians:    int   = 50000      # Total number of Gaussians
     sh_degree:      int   = SH_DEGREE  # Spherical harmonic degree
     scene_scale:    float = 10.0       # Scale of the scene in metres
-    near:           float = 0.1        # Near clipping plane
+    near:           float = 1.0        # Near clipping plane (m); closer Gaussians would cover the whole image
     far:            float = 100.0      # Far clipping plane
     init_opacity:   float = 0.1        # Initial opacity before training
     init_scale:     float = 0.1        # Initial Gaussian scale (metres)
@@ -146,8 +146,10 @@ class GaussianScene(nn.Module):
         """
         Compute RGB colour from spherical harmonic coefficients.
 
-        For degree-0 SH (view-independent), colour = sigmoid(sh_dc).
-        For higher degrees, colour depends on view direction.
+        Follows the 3DGS convention: colour = C0 * sh_dc + 0.5 (+ higher-order
+        terms when a view direction is given), clamped to [0, 1]. This is the
+        exact inverse of how colours are stored, sh_dc = (rgb - 0.5) / C0, so
+        an RGB colour written into the scene renders as that colour.
 
         Args:
             view_dir: (N, 3) unit vectors from camera to each Gaussian
@@ -170,7 +172,7 @@ class GaussianScene(nn.Module):
                              z.unsqueeze(1) * sh2 -
                              x.unsqueeze(1) * sh3)
 
-        return torch.sigmoid(colour + 0.5)  # shift so 0 init → grey
+        return torch.clamp(colour + 0.5, 0.0, 1.0)  # sh_dc = 0 renders mid-grey
 
     def project_to_2d(self, camera: "Camera") -> dict:
         """
@@ -207,13 +209,23 @@ class GaussianScene(nn.Module):
         y_2d   = pos_cam[:, 1] / (pos_cam[:, 2] + 1e-8) * fy + cy
         means2d = torch.stack([x_2d, y_2d], dim=1)  # (N, 2)
 
-        # Project 3D covariance to 2D (Jakub Kubáček approximation)
+        # Project 3D covariance to 2D with the local affine approximation of
+        # EWA splatting (Zwicker et al., 2001), as used in 3DGS:
+        # cov2d = J W cov3d W^T J^T, with J the Jacobian of the projection
         cov3d  = self.get_covariance()  # (N, 3, 3)
+        # As in the reference implementation, clamp x/z and y/z to 1.3x the
+        # field of view before building J, so Gaussians far outside the image
+        # do not produce exploding 2D covariances.
+        z_c    = pos_cam[:, 2] + 1e-8
+        lim_x  = 1.3 * (camera.width / 2) / fx
+        lim_y  = 1.3 * (camera.height / 2) / fy
+        tx     = torch.clamp(pos_cam[:, 0] / z_c, -lim_x, lim_x) * z_c
+        ty     = torch.clamp(pos_cam[:, 1] / z_c, -lim_y, lim_y) * z_c
         J      = torch.zeros(N, 2, 3, device=self.device)  # Jacobian
-        J[:, 0, 0] = fx / (pos_cam[:, 2] + 1e-8)
-        J[:, 0, 2] = -fx * pos_cam[:, 0] / (pos_cam[:, 2]**2 + 1e-8)
-        J[:, 1, 1] = fy / (pos_cam[:, 2] + 1e-8)
-        J[:, 1, 2] = -fy * pos_cam[:, 1] / (pos_cam[:, 2]**2 + 1e-8)
+        J[:, 0, 0] = fx / z_c
+        J[:, 0, 2] = -fx * tx / (z_c ** 2)
+        J[:, 1, 1] = fy / z_c
+        J[:, 1, 2] = -fy * ty / (z_c ** 2)
 
         R_cw_b = R_cw.unsqueeze(0).expand(N, -1, -1)  # (N, 3, 3)
         W      = torch.bmm(J, R_cw_b)                 # (N, 2, 3)
@@ -279,7 +291,7 @@ class GaussianScene(nn.Module):
 
         # Buildings (20% of Gaussians)
         n_bld  = int(N * 0.20)
-        bld_x  = rng.choice([-s * 1.2, s * 1.2], n_bld)
+        bld_x  = rng.choice([-s * 0.8, s * 0.8], n_bld)
         bld_x += rng.uniform(-s * 0.3, s * 0.3, n_bld)
         bld_y  = rng.uniform(0, s * 1.5, n_bld)
         bld_z  = rng.uniform(-s * 2, s * 2, n_bld)
@@ -297,7 +309,7 @@ class GaussianScene(nn.Module):
         for vi in range(5):
             n_per_veh = n_veh // 5
             lane      = rng.choice([-2.5, -0.5, 1.5, 3.5])
-            veh_z     = rng.uniform(-s * 1.5, s * 1.5)
+            veh_z     = rng.uniform(3.0, s * 2.0)   # ahead of the default camera
             veh_x     = rng.normal(lane, 0.15, n_per_veh)
             veh_y     = rng.uniform(0.0, 1.5, n_per_veh)
             veh_z_pts = rng.normal(veh_z, 0.8, n_per_veh)
@@ -312,8 +324,30 @@ class GaussianScene(nn.Module):
         col_np  = np.vstack(colours).astype(np.float32)[:N]
         lay_np  = np.array(layers, dtype=np.int64)[:N]
 
+        # Size and opacity per element. Without training, the Gaussians must be
+        # large and opaque enough to form continuous surfaces when rendered.
+        n_total = len(pos_np)
+        scale_np = np.empty((n_total, 3), dtype=np.float32)
+        opac_np = np.empty(n_total, dtype=np.float32)
+        road_end = n_road
+        sky_end = road_end + n_sky
+        bld_end = sky_end + n_bld
+        scale_np[:road_end] = [0.9, 0.03, 0.9]      # flat discs on the road
+        opac_np[:road_end] = 0.9
+        scale_np[road_end:sky_end] = [5.0, 5.0, 5.0]  # broad sky patches
+        opac_np[road_end:sky_end] = 0.8
+        scale_np[sky_end:bld_end] = [0.6, 0.9, 0.6]   # building facades
+        opac_np[sky_end:bld_end] = 0.9
+        scale_np[bld_end:] = [0.3, 0.3, 0.45]         # car bodies
+        opac_np[bld_end:] = 0.95
+        scale_np *= rng.uniform(0.8, 1.2, (n_total, 1)).astype(np.float32)
+
         with torch.no_grad():
             self.positions.data  = torch.from_numpy(pos_np).to(self.device)
+            self.scales.data     = torch.log(torch.from_numpy(scale_np)).to(self.device)
+            self.opacities.data  = torch.logit(
+                torch.from_numpy(opac_np).unsqueeze(1)
+            ).to(self.device)
             # Convert RGB to SH dc coefficient
             self.sh_dc.data      = torch.from_numpy(
                 (col_np - 0.5) / 0.28209479
